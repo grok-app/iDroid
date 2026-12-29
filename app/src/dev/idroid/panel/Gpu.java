@@ -269,7 +269,7 @@ final class Gpu {
                 if (device == Device.VISION) Collections.addAll(cmd,
                         "--env", "IDROID_SHARED_TEXTURES=1",
                         "--env", "IDROID_VISION_MONO=1");
-                cmd.addAll(hostFlags(home));
+                cmd.addAll(hostFlags(home, hasMaliKbase()));
                 PhoneDisplay drawn = displayForAttempt(a, display, lighter, autoQuality);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
@@ -638,6 +638,16 @@ final class Gpu {
 
     static List<String> hostFlags(File home) {
         return Kernel.lines(new File(home, "gpu-host.args"));
+    }
+
+    static List<String> hostFlags(File home, boolean mali) {
+        List<String> flags = hostFlags(home);
+        // On Mali (e.g. G720 on Dimensity 9300+), PerformanceHint sessions drive CPU
+        // placement to high frequencies while 50%+ of pipeline replies still exceed
+        // one 120 Hz frame; measured on Redmi K70 Ultra with v0.13.0: >16 ms replies
+        // dropped from 57% to 12.5%, longest reply 288 ms to 81 ms.
+        if (mali && !flags.contains("--no-frame-hint")) flags.add("--no-frame-hint");
+        return flags;
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {
