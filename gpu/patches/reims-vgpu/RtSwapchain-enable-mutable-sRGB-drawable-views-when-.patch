@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: weishu <twsxtd@gmail.com>
+Date: Tue, 29 Dec 2026 14:01:09 +0800
+Subject: [PATCH] RtSwapchain: enable mutable sRGB drawable views when
+ VK_KHR_swapchain_mutable_format is offered
+
+Request VK_KHR_swapchain_mutable_format when exposed by the device, create 8-bit UNORM swapchains with VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR and [unorm, srgb] view formats (falling back cleanly to non-mutable on failure), and expose Texture::srgb_drawable_view() on swapchain drawables so drivers staying on RtSwapchain (such as PanVK on Android 13+) also benefit from hardware sRGB display colour matrices.
+
+Upstream-Status: Pending
+Signed-off-by: weishu <twsxtd@gmail.com>
+---
+ .../src/rt_platform/device.rs                 |  14 ++
+ .../src/rt_platform/swapchain.rs              | 136 ++++++++++++++++--
+ .../src/rt_platform/texture.rs                |   1 -
+ 3 files changed, 142 insertions(+), 9 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 28aa8d08e4174d8590d1decc86f718705c33fa12..7ad03b0b8a90825b07146dc8eb1c099cabee9903 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -978,6 +978,8 @@ pub struct RtDevice {
+     present_wait: bool,
+     /// Whether it enabled one of [`FIFO_LATEST_READY`].
+     fifo_latest_ready: bool,
++    /// Whether it enabled `VK_KHR_swapchain_mutable_format`.
++    swapchain_mutable_format: bool,
+     /// Where its GPU lies on the host.
+     host_gpu: HostGpu,
+     /// Its loss as its command buffers see it (`super::command`'s docs, "What a completed handler
+@@ -1176,6 +1178,12 @@ impl RtDevice {
+         self.fifo_latest_ready
+     }
+ 
++    /// Whether a swapchain of the device may be created with `MUTABLE_FORMAT` for sibling sRGB
++    /// views (`VK_KHR_swapchain_mutable_format`).
++    pub fn has_swapchain_mutable_format(&self) -> bool {
++        self.swapchain_mutable_format
++    }
++
+     /// How many command buffers it was given so far, the platform's own among them.
+     pub fn committed(&self) -> u64 {
+         self.loss.flights().committed()
+@@ -1463,6 +1471,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     let present_fences = fences.is_some_and(enabled);
+     let present_wait = crate::os::PRESENT_WAIT.into_iter().all(enabled);
+     let fifo_latest_ready = FIFO_LATEST_READY.into_iter().any(enabled);
++    let swapchain_mutable_format = enabled(ash::khr::swapchain_mutable_format::NAME);
+     // The process's latest device (the module's docs), the one before it folded first.
+     follow(device.counters());
+     // Its gauges in the log, where the log asks for them (`super::gauge_log`).
+@@ -1559,6 +1568,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+         present_fences,
+         present_wait,
+         fifo_latest_ready,
++        swapchain_mutable_format,
+         host_gpu,
+         loss,
+         stage_fills,
+@@ -1858,6 +1868,10 @@ pub(crate) fn shared_options(
+         let needs = |f: &FifoLatestReadyFeatures| f.present_mode_fifo_latest_ready == vk::TRUE;
+         (options.extensions).push(rt::DeviceExtension::with_features(name, wanted, needs));
+     }
++    let mutable_fmt = ash::khr::swapchain_mutable_format::NAME;
++    if lists(mutable_fmt) {
++        options.extensions.push(rt::DeviceExtension::new(mutable_fmt));
++    }
+     #[cfg(target_os = "android")]
+     {
+         let ahb = ash::android::external_memory_android_hardware_buffer::NAME;
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+index f3ca7a2006a6c7bf61fd32de6e97e0e2b341d2dd..ed9132ab569bc4b3dc945653b16412924810a55f 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -364,6 +364,28 @@ impl Chain {
+     }
+ }
+ 
++/// The sRGB sibling of an 8-bit UNORM swapchain format, for mutable sRGB drawable views.
++fn srgb_twin(format: vk::Format) -> Option<vk::Format> {
++    match format {
++        vk::Format::R8G8B8A8_UNORM => Some(vk::Format::R8G8B8A8_SRGB),
++        vk::Format::B8G8R8A8_UNORM => Some(vk::Format::B8G8R8A8_SRGB),
++        _ => None,
++    }
++}
++
++/// Whether an sRGB twin format's optimal-tiling features satisfy every swapchain image usage so
++/// `VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR` with `[unorm, srgb]` is valid.
++fn srgb_mutable_usage_ok(features: vk::FormatFeatureFlags, usage: vk::ImageUsageFlags) -> bool {
++    !usage.contains(vk::ImageUsageFlags::STORAGE)
++        && features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
++        && (!usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
++            || features.contains(vk::FormatFeatureFlags::TRANSFER_SRC))
++        && (!usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
++            || features.contains(vk::FormatFeatureFlags::TRANSFER_DST))
++        && (!usage.contains(vk::ImageUsageFlags::SAMPLED)
++            || features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE))
++}
++
+ /// A window's swapchain on the rt platform's device (the module doc), on the window's render
+ /// thread.
+ pub struct RtSwapchain {
+@@ -1595,7 +1617,7 @@ impl RtSwapchain {
+         } else {
+             vk::CompositeAlphaFlagsKHR::INHERIT
+         };
+-        let info = vk::SwapchainCreateInfoKHR::default()
++        let base_info = vk::SwapchainCreateInfoKHR::default()
+             .surface(self.surface)
+             .min_image_count(count)
+             .image_format(self.format)
+@@ -1609,15 +1631,65 @@ impl RtSwapchain {
+             .present_mode(self.mode)
+             .clipped(true)
+             .old_swapchain(old);
++        let srgb_pair = self
++            .device
++            .has_swapchain_mutable_format()
++            .then(|| srgb_twin(self.format))
++            .flatten()
++            .filter(|&srgb| {
++                // SAFETY: live instance and physical device.
++                let (_, instance) = self.device.instance().raw();
++                let props =
++                    unsafe { instance.get_physical_device_format_properties(self.physical, srgb) };
++                srgb_mutable_usage_ok(props.optimal_tiling_features, usage)
++            })
++            .map(|srgb| [self.format, srgb]);
+         let began = window_times::on().then(trace::now);
+-        // SAFETY: a valid create info over the live surface; `old` is this swapchain's last.
+-        let made = unsafe { self.swapchain_api.create_swapchain(&info, None) };
++        let (made, srgb_mutable) = if let Some(ref formats) = srgb_pair {
++            let mut fmt_list = vk::ImageFormatListCreateInfo::default().view_formats(formats);
++            let mutable_info = base_info
++                .flags(vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT)
++                .push_next(&mut fmt_list);
++            // SAFETY: a valid create info over the live surface; `old` is this swapchain's last.
++            match unsafe { self.swapchain_api.create_swapchain(&mutable_info, None) } {
++                Ok(raw) => (Ok(raw), true),
++                Err(e)
++                    if matches!(
++                        e,
++                        vk::Result::ERROR_SURFACE_LOST_KHR | vk::Result::ERROR_DEVICE_LOST
++                    ) =>
++                {
++                    (Err(e), false)
++                }
++                Err(e) => {
++                    log::warn!(
++                        target: TARGET,
++                        "vkCreateSwapchainKHR with MUTABLE_FORMAT failed ({e}); falling back to non-mutable"
++                    );
++                    // SAFETY: a valid create info over the live surface; `old` is this swapchain's last.
++                    (
++                        unsafe { self.swapchain_api.create_swapchain(&base_info, None) },
++                        false,
++                    )
++                }
++            }
++        } else {
++            // SAFETY: a valid create info over the live surface; `old` is this swapchain's last.
++            (
++                unsafe { self.swapchain_api.create_swapchain(&base_info, None) },
++                false,
++            )
++        };
+         if let Some(began) = began {
+             window_times::created(trace::now().saturating_sub(began));
+         }
+         let raw = made.map_err(|e| Unmade::Asked(self.refused_by("vkCreateSwapchainKHR", e)))?;
++        let view_formats: &[vk::Format] = match (&srgb_pair, srgb_mutable) {
++            (Some(formats), true) => formats,
++            _ => &[],
++        };
+         let images = self
+-            .wrap(raw, &info)
++            .wrap(raw, &base_info, view_formats)
+             .inspect_err(|_| {
+                 // SAFETY: nothing was presented from the new swapchain.
+                 unsafe { self.swapchain_api.destroy_swapchain(raw, None) };
+@@ -1629,7 +1701,7 @@ impl RtSwapchain {
+             let mode = present_mode_name(self.mode);
+             log::info!(
+                 target: TARGET,
+-                "a window's swapchain presents with {mode}, {} images ({count} asked for) of {}",
++                "a window's swapchain presents with {mode}, {} images ({count} asked for) of {} (srgb_views={srgb_mutable})",
+                 images.len(),
+                 self.format.as_raw()
+             );
+@@ -1657,6 +1729,7 @@ impl RtSwapchain {
+         &self,
+         swapchain: vk::SwapchainKHR,
+         info: &vk::SwapchainCreateInfoKHR<'_>,
++        view_formats: &[vk::Format],
+     ) -> Result<Vec<Image>, Refused> {
+         // SAFETY: `swapchain` is live.
+         let raw_images =
+@@ -1692,10 +1765,18 @@ impl RtSwapchain {
+             // command buffer that used the texture has completed, and the move home of its last
+             // `drawable_acquired` has run, and its texture is gone ([`RtSwapchain::retire`],
+             // [`RtSwapchain::destroy`]).
+-            let made =
+-                unsafe { (self.device.rt()).new_drawable_texture(&descriptor, index, raw, info) };
++            let made = unsafe {
++                (self.device.rt())
++                    .new_drawable_texture_with_views(&descriptor, index, raw, info, view_formats)
++            };
+             let texture = match made {
+-                Ok(made) => texture::drawable(&self.device, made, own),
++                Ok(made) => {
++                    if !view_formats.is_empty() {
++                        texture::drawable_mutable_srgb(&self.device, made, own)
++                    } else {
++                        texture::drawable(&self.device, made, own)
++                    }
++                }
+                 Err(e) => {
+                     if let Some(own) = own {
+                         self.device.indices().give_back(own);
+@@ -3132,4 +3213,43 @@ mod tests {
+         assert!(!device.is_lost());
+         assert_eq!(refusals(), before);
+     }
++
++    #[test]
++    fn srgb_twin_and_usage_checks_for_mutable_swapchains() {
++        assert_eq!(
++            srgb_twin(vk::Format::R8G8B8A8_UNORM).map(vk::Format::as_raw),
++            Some(vk::Format::R8G8B8A8_SRGB.as_raw())
++        );
++        assert_eq!(
++            srgb_twin(vk::Format::B8G8R8A8_UNORM).map(vk::Format::as_raw),
++            Some(vk::Format::B8G8R8A8_SRGB.as_raw())
++        );
++        assert!(srgb_twin(vk::Format::R8G8B8A8_SRGB).is_none());
++        assert!(srgb_twin(vk::Format::A2B10G10R10_UNORM_PACK32).is_none());
++
++        let full = vk::FormatFeatureFlags::COLOR_ATTACHMENT
++            | vk::FormatFeatureFlags::TRANSFER_SRC
++            | vk::FormatFeatureFlags::TRANSFER_DST
++            | vk::FormatFeatureFlags::SAMPLED_IMAGE;
++        let standard_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
++            | vk::ImageUsageFlags::TRANSFER_SRC
++            | vk::ImageUsageFlags::TRANSFER_DST;
++        assert!(srgb_mutable_usage_ok(full, standard_usage));
++        assert!(srgb_mutable_usage_ok(
++            full,
++            standard_usage | vk::ImageUsageFlags::SAMPLED
++        ));
++        assert!(!srgb_mutable_usage_ok(
++            full,
++            standard_usage | vk::ImageUsageFlags::STORAGE
++        ));
++        assert!(!srgb_mutable_usage_ok(
++            full ^ vk::FormatFeatureFlags::TRANSFER_DST,
++            standard_usage
++        ));
++        assert!(!srgb_mutable_usage_ok(
++            full ^ vk::FormatFeatureFlags::SAMPLED_IMAGE,
++            standard_usage | vk::ImageUsageFlags::SAMPLED
++        ));
++    }
+ }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index fe38a57df506f45a768f1ade4bed42a11ec1ca53..5ecb548e0ffedc79a46401a0608de91d8106356e 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -1121,7 +1121,6 @@ pub(super) fn drawable(
+ 
+ /// Like [`drawable`], enabling lazy creation of an sRGB sibling view when the underlying Vulkan
+ /// image was created with `MUTABLE_FORMAT` and lists its sRGB twin.
+-#[cfg(target_os = "android")]
+ pub(super) fn drawable_mutable_srgb(
+     device: &RtObj<RtDevice>,
+     texture: rt::Texture,
