@@ -80,54 +80,16 @@ jobs:
   ios:
     needs: ios-kept
     if: needs.ios-kept.outputs.hit != 'true'
-    runs-on: xcode-27
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Xcode
+      # Forks cannot reach the upstream xcode-27 runner. The guest binaries and Metal
+      # bundles do not change for host-side tuning, so reuse them from the official
+      # v0.13.0 APK and let the Linux build job compile ikernel, the GPU stack and APK.
+      - name: Reuse official v0.13.0 prebuilt guest assets
         run: |
-          DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$DEVELOPER_DIR" xcrun --sdk iphoneos --show-sdk-version
-
-      # The Metal bundles are built from reims-vgpu's guest sources and gpu/bundle alone: kept by
-      # themselves as well, so that a change to guest/ does not build them again.
-      - uses: actions/cache@v6
-        id: bundle
-        with:
-          path: |
-            build/gpu/bundle/reims-graphics.bundle
-            build/gpu/bundle-watch/reims-graphics.bundle
-            build/gpu/bundle-mac/reims-graphics.bundle
-          key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
-
-      - name: Guest hooks, unified daemon, camera provider, mirroring encoder, speaker driver, and helpers
-        run: |
-          scripts/build-camera.sh
-          scripts/build-airplay.sh
-          scripts/build-audio.sh
-          scripts/build-gamepad.sh
-          scripts/build-installer.sh
-          scripts/build-dns.sh
-          scripts/build-location.sh
-          scripts/build-hooks.sh
-          scripts/build-daemon.sh
-      - name: CarPlay display encoder tests
-        run: scripts/test-ftvc.sh
-      - name: Metal bundles
-        if: steps.bundle.outputs.cache-hit != 'true'
-        run: |
-          scripts/gpu-sources.sh reims-vgpu
-          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
-
-      # One archive, which keeps the files' modes as they are: an artifact's files lose them.
-      - name: Pack
-        run: |
-          mkdir -p build/ios
-          tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location guest-hooks guest-daemon guest-stopwatch \
-            gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
-            gpu/bundle-mac/reims-graphics.bundle
+          python3 scripts/rebuild-ios-tar.py /tmp/idroid-official.apk
           ls -l build/ios
       - uses: actions/upload-artifact@v7
         with:
